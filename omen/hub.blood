@@ -1,0 +1,109 @@
+namespace omen
+
+/// A connection has exactly one subscription. IDs are caller-owned and unique
+/// within a hub. Members are dense, so broadcasting never walks idle topics.
+pub struct Hub {
+    priv index: Rooms,
+    priv seats: Map<u64, Seat> = [],
+}
+
+// The standalone hub accepts arbitrary u64 IDs. A server already has a
+// dense peer table, so it can store each reverse index in the peer itself.
+priv struct Rooms {
+    by_name: std.SecureMap<str, u64>,
+    rooms: Vec<Room> = [],
+    free: Vec<u64> = [],
+    // A fresh stamp on every membership change, including room reuse.
+    revision: u64 = 0,
+}
+
+priv struct Room {
+    name: str,
+    revision: u64 = 0,
+    ids: Vec<u64> = [],
+}
+
+@derive(Copy)
+priv struct Seat {
+    room: u64 = 0,
+    offset: u64 = 0,
+}
+
+pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
+    Hub { index: new_rooms()? }
+}
+
+priv fn new_rooms() -> Rooms needs { std.sys.Random } fails { std.sys.IoError } {
+    Rooms { by_name: std.SecureMap.new<str, u64>()? }
+}
+
+/// Returns false for an ID that is already subscribed, even on another topic.
+pub fn Hub.subscribe(mut h: Hub, topic: str, id: u64) -> bool {
+    if h.seats.contains(id) { return false }
+    let seat = join_room(mut h.index, topic, id)
+    h.seats.insert(id, seat)
+    true
+}
+
+priv fn join_room(mut h: Rooms, topic: str, id: u64) -> Seat {
+    let room = if h.by_name.get_cloned_str(topic) is .Some(n) {
+        n
+    } else {
+        let next = h.free.pop() ?? h.rooms.len()
+        let fresh = Room { name: topic.clone() }
+        if next == h.rooms.len() { h.rooms.push(move fresh) }
+        else { h.rooms[next] = move fresh }
+        h.by_name.insert(topic.clone(), next)
+        next
+    }
+    let offset = h.rooms[room].ids.len()
+    h.rooms[room].ids.push(id)
+    h.revision += 1
+    h.rooms[room].revision = h.revision
+    Seat { room, offset }
+}
+
+/// Swap-delete and repair only the moved subscriber's reverse index.
+pub fn Hub.unsubscribe(mut h: Hub, id: u64) -> bool {
+    let .Some(seat) = h.seats.remove(id) else { return false }
+    if leave_room(mut h.index, seat) is .Some(other) { h.seats.insert(other, seat) }
+    true
+}
+
+// Return the ID, if any, that moved into the vacated seat.
+priv fn leave_room(mut h: Rooms, seat: Seat) -> Option<u64> {
+    let room = seat.room
+    let _ = h.rooms[room].ids.swap_remove(seat.offset) ?? return .None
+    h.revision += 1
+    h.rooms[room].revision = h.revision
+    if seat.offset < h.rooms[room].ids.len() {
+        return .Some(h.rooms[room].ids[seat.offset])
+    }
+    if h.rooms[room].ids.is_empty() {
+        let _ = h.by_name.remove(h.rooms[room].name)
+        h.rooms[room] = Room { name: "" }
+        h.free.push(room)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Audience {
+    revision: u64,
+    ids: [u64],
+}
+
+priv fn audience(h: Rooms, topic: str) -> Audience from { h } {
+    if h.by_name.get_cloned_str(topic) is .Some(room) {
+        return Audience { revision: h.rooms[room].revision, ids: h.rooms[room].ids.view_of() }
+    }
+    Audience { revision: 0, ids: h.free.view_of()[0..0] }
+}
+
+/// Borrow the IDs until the next mutation. Order may change on unsubscribe.
+pub fn Hub.members(h: Hub, topic: str) -> [u64] from { h } {
+    audience(h.index, topic).ids
+}
+
+pub fn Hub.len(h: Hub) -> u64 { h.seats.len() }
+pub fn Hub.topics(h: Hub) -> u64 { h.index.by_name.len() }

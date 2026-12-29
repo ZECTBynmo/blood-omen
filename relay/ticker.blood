@@ -1,0 +1,22 @@
+namespace relay.ticker
+
+/// Minimal embedded publisher. Subscribe at ws://127.0.0.1:9000/sub/ticks.
+pub fn main() fails { std.sys.IoError, omen.InvalidConfig, omen.PublishError } {
+    provide { std.sys.Host } {
+        let server = omen.Server.bind(omen.Config {})?
+        defer omen.Server.close(move server)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals)?
+        let next = std.sys.Clock.now()
+        let sequence = 0u64
+        while std.sys.Signals.try_recv(signals)?.is_none() {
+            let _ = server.tick(50)?
+            let now = std.sys.Clock.now()
+            if now >= next {
+                sequence += 1
+                let _ = server.publish_text("ticks", "tick $sequence")?
+                next = now + 1_000_000_000
+            }
+        }
+    }
+}

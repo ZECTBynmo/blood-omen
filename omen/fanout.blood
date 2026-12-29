@@ -1,0 +1,163 @@
+namespace omen
+
+// Capture generation-tagged recipients once. The hub can then swap-remove,
+// accept new subscribers, and recycle sockets between chunks. Reuse both
+// buffers on the next publication when the queue drains.
+priv struct Batch {
+    revision: u64 = 0,
+    tokens: Vec<u64> = [],
+    wire: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+    messages: u64 = 0,
+    started: u64 = 0,
+    prepare_ns: u64 = 0,
+    dispatch_ns: u64 = 0,
+    chunks: u64 = 0,
+}
+
+priv struct Fanout {
+    pending: std.VecDeque<Batch> = std.VecDeque.new<Batch>(),
+    spare: Batch = Batch {},
+    next_ns: u64 = 0,
+}
+
+// Coalesce successive reads only when no one has received the tail batch
+// yet and the topic's exact membership is unchanged. This keeps bursts from
+// paying for a separate recipient list and syscall for each small message.
+priv fn merge_tail(mut work: Fanout, target: Audience, wire: std.bytes.Bytes, messages: u64) -> bool {
+    let .Some(tail) = work.pending.back() else { return false }
+    if tail.at != 0 || tail.revision != target.revision || tail.wire.len() + wire.len() > 16_384 {
+        return false
+    }
+    let .Some(job) = work.pending.pop_back() else { return false }
+    job.wire.push_bytes(wire)
+    job.messages += messages
+    work.pending.push_back(move job)
+    true
+}
+
+priv fn stage(mut work: Fanout, mut net: Network, limits: Config, target: Audience,
+              mut wire: std.bytes.Bytes, messages: u64) -> bool {
+    if !target.ids.is_empty() {
+        let available = limits.max_fanout_bytes - net.stats.fanout_bytes
+        if wire.len() <= available && merge_tail(mut work, target, wire, messages) {
+            net.stats.fanout_bytes += wire.len()
+            net.stats.messages += messages
+            return true
+        }
+        let cost = target.ids.len() * 8 + wire.len()
+        if work.pending.len() >= 256 || cost > available {
+            net.stats.overloads += 1
+            return false
+        }
+        let job = std.mem.replace(mut work.spare, Batch {})
+        job.started = std.perf.now_ns()
+        job.revision = target.revision
+        job.tokens.reserve(target.ids.len())
+        for i in target.ids { job.tokens.push(net.slots[i].token) }
+        std.mem.swap(mut job.wire, mut wire)
+        job.messages = messages
+        net.stats.fanout_bytes += cost
+        net.stats.batches += 1
+        job.prepare_ns = std.perf.now_ns() - job.started
+        job.dispatch_ns = 0
+        job.chunks = 0
+        work.pending.push_back(move job)
+    }
+    net.stats.messages += messages
+    true
+}
+
+priv fn route_batch(mut s: Server, i: u64, count: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if count == 0 { return true }
+    let topic = if s.peers[i].role == .Parent {
+        s.config.upstreams[s.peers[i].feed].topic
+    } else {
+        let .Some(publisher) = s.publishers.get_view(i) else { return false }
+        publisher.topic
+    }
+    if !stage(mut s.work, mut s.net, s.config, audience(s.hub, topic), mut s.batch, count) {
+        // Do not silently skip a batch and keep reading an overloaded source.
+        disconnect(mut s, i)
+        return false
+    }
+    s.batch.clear()
+    true
+}
+
+priv fn work_wait(work: Fanout, max_ns: u64) -> u64 {
+    if work.pending.is_empty() { return max_ns }
+    std.num.min(max_ns, work.next_ns.saturating_sub(std.perf.now_ns()))
+}
+
+// Only one chunk between polls. Optional rate control is in socket writes/s,
+// so a single write can still deliver a burst of consecutive messages.
+priv fn drain_with(mut s: Server, writers: u64,
+                   dispatch: |mut Server, [u64], std.bytes.Bytes, u64| -> ()) {
+    if s.work.pending.is_empty() { return }
+    let start = std.perf.now_ns()
+    if start < s.work.next_ns { return }
+    let rate = s.config.fanout_rate
+    let limit = 512 * writers
+    let budget = if rate == 0 { limit } else { std.num.clamp(rate / 1000, 1, limit) }
+    let used = 0u64
+    while used < budget {
+        let .Some(job) = s.work.pending.pop_front() else { break }
+        let n = std.num.min(budget - used, job.tokens.len() - job.at)
+        let before = std.perf.now_ns()
+        let tokens = job.tokens.view_of()[job.at..job.at + n]
+        dispatch(mut s, tokens, job.wire, job.messages)
+        job.dispatch_ns += std.perf.now_ns() - before
+        job.chunks += 1
+        used += n
+        job.at += n
+        if job.at < job.tokens.len() {
+            s.work.pending.push_front(move job)
+            break
+        }
+        s.net.stats.fanout_bytes -= job.tokens.len() * 8 + job.wire.len()
+        let elapsed = std.perf.now_ns() - job.started
+        s.net.stats.last_prepare_ns = job.prepare_ns
+        s.net.stats.last_dispatch_ns = job.dispatch_ns
+        s.net.stats.last_wait_ns = elapsed - job.prepare_ns - job.dispatch_ns
+        s.net.stats.last_chunks = job.chunks
+        s.net.stats.last_fanout_ns = elapsed
+        s.net.stats.peak_fanout_ns = std.num.max(s.net.stats.peak_fanout_ns, elapsed)
+        job.tokens.clear()
+        job.wire.clear()
+        job.at = 0
+        s.work.spare = move job
+    }
+    if rate > 0 {
+        // Account for wakeup jitter, without banking credit across idle time.
+        let base = if s.work.next_ns == 0 || start - s.work.next_ns > 1_000_000 {
+            start
+        } else { s.work.next_ns }
+        s.work.next_ns = base + used * 1_000_000_000 / rate
+    }
+}
+
+priv fn serial_dispatch(mut s: Server, tokens: [u64], wire: std.bytes.Bytes, messages: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    for token in tokens {
+        let i = token & 0xffff_ffff
+        if s.net.slots[i].token != token || s.peers[i].role != .Subscriber { continue }
+        if offer(mut s.net, i, wire, s.config) { s.net.stats.deliveries += messages }
+        else { disconnect(mut s, i) }
+    }
+}
+
+priv fn drain(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    drain_with(mut s, 1, serial_dispatch)
+}
+
+priv fn drain_parallel(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if s.work.pending.is_empty() { return }
+    if s.config.writers == 1 { drain(mut s); return }
+    let width = std.num.min(s.config.writers, std.tasks.Tasks.width())
+    drain_with(mut s, width, |mut server, tokens, wire, messages| {
+        let writers = std.num.min(width, tokens.len() / WRITE_BLOCK)
+        if writers > 1 { parallel_dispatch(mut server, tokens, wire, messages, writers) }
+        else { serial_dispatch(mut server, tokens, wire, messages) }
+    })
+}

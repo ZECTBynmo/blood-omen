@@ -1,0 +1,182 @@
+namespace omen
+
+// Level-triggered readiness lets one busy peer yield after a single read or
+// write. A listener has a similar budget during a connection storm.
+priv fn accept_ready(mut s: Server, listener: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if s.resume_accept != 0 { return }
+    for _ in 0..64 {
+        let fd = try { std.sys.Net.accept_nonblocking(s.listeners[listener])? } catch {
+            e => {
+                if temporary(e) { return }
+                if e.kind is .Other { code } {
+                    if code == std.os.ECONNABORTED { continue }
+                    if code == std.os.EMFILE || code == std.os.ENFILE ||
+                        code == std.os.ENOBUFS || code == std.os.ENOMEM {
+                        // A readable listener would spin while descriptors are
+                        // exhausted. Keep existing connections serviceable.
+                        for fd in s.listeners { std.sys.Poll.deregister_fd(mut s.net.poll, fd.borrow())? }
+                        s.net.stats.accept_backoffs += 1
+                        s.resume_accept = s.now + 250
+                        return
+                    }
+                }
+                fail e
+            },
+        }
+        if s.net.stats.connections >= s.config.max_connections ||
+            s.net.stats.handshakes >= s.config.max_handshakes {
+            s.net.stats.rejected += 1
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let i = attach(mut s.net, move fd, false)?
+        install(mut s, i, .Handshake, 0)
+        s.net.stats.handshakes += 1
+        s.net.stats.connections += 1
+    }
+}
+
+// Retain state only for a split handshake or frame. Complete reads borrow
+// the shared scratch buffer, even for the first frame after an upgrade.
+priv struct Incomplete {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scan: u64 = 0,
+}
+
+priv fn retain_input(mut s: Server, i: u64, move pending: Incomplete)
+    needs { std.sys.Net, std.sys.Poll } {
+    let n = pending.bytes.len()
+    if n > s.config.max_total_input_bytes - s.net.stats.input_bytes {
+        input_overload(mut s, i)
+        return
+    }
+    // A large frame followed by one byte of the next must not pin the
+    // allocation from the previous frame for the lifetime of the socket.
+    if pending.bytes.cap() > std.num.max(1024u64, n * 4) {
+        let smaller = std.bytes.Bytes.with_capacity(n)
+        smaller.push_bytes(pending.bytes)
+        pending.bytes = move smaller
+    }
+    s.net.stats.input_bytes += n
+    s.inputs.insert(i, move pending)
+}
+
+priv fn receive(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(fd) = s.net.slots[i].fd else { return }
+    s.scratch.clear()
+    let n = try { std.sys.Net.recv_upto(fd, mut s.scratch, 16_384)? } catch {
+        e => { if temporary(e) { return }; 0u64 },
+    }
+    if n == 0 { disconnect(mut s, i); return }
+    let input = std.mem.replace(mut s.scratch, std.bytes.Bytes.new())
+    if s.peers[i].role == .Parent {
+        parent_input(mut s, i, input)
+    } else if s.inputs.remove(i) is .Some(pending) {
+        s.net.stats.input_bytes -= pending.bytes.len()
+        pending.bytes.push_bytes(input)
+        let used = client_input(mut s, i, pending.bytes, mut pending.scan)
+        if used < pending.bytes.len() && !(s.peers[i].role is .Empty | .Closing) {
+            pending.bytes.consume(used)
+            retain_input(mut s, i, move pending)
+        }
+    } else {
+        let scan = 0u64
+        let used = client_input(mut s, i, input, mut scan)
+        if used < n && !(s.peers[i].role is .Empty | .Closing) {
+            let pending = Incomplete { scan }
+            pending.bytes.push_bytes(input.view_range(used, n))
+            retain_input(mut s, i, move pending)
+        }
+    }
+    s.scratch = move input
+}
+
+priv fn ready_event(mut s: Server, ev: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    if ev.token.raw < s.listeners.len() { accept_ready(mut s, ev.token.raw)?; return }
+    let i = ev.token.raw & 0xffff_ffff
+    if i >= s.peers.len() || s.net.slots[i].token != ev.token.raw || s.peers[i].role == .Empty { return }
+    if s.peers[i].role == .Dialing {
+        if !connected(mut s, i) { disconnect(mut s, i); return }
+    }
+    if ev.writable && !flush(mut s.net, i) { disconnect(mut s, i); return }
+    if s.peers[i].role == .Closing {
+        if !s.net.slots[i].writing || ev.hangup || ev.error { disconnect(mut s, i) }
+    } else if ev.readable || ev.error || ev.hangup {
+        receive(mut s, i)
+    }
+}
+
+priv fn expire(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let role = s.peers[i].role
+    if role == .Empty || s.now < s.peers[i].deadline { return }
+    if role is .Handshake | .Closing | .Dialing || s.peers[i].pinging ||
+        (role == .Parent && !s.feeds[s.peers[i].feed].ready) {
+        s.net.stats.timeouts += 1
+        disconnect(mut s, i)
+        return
+    }
+    s.peers[i].pinging = true
+    s.peers[i].deadline = s.now.saturating_add(s.config.heartbeat_ms)
+    if role == .Parent {
+        if !ping_parent(mut s, i) { disconnect(mut s, i) }
+    } else if !offer(mut s.net, i, s.ping, s.config) {
+        disconnect(mut s, i)
+    }
+}
+
+// Incremental sweeping spreads timeout checks over 16 polls, without a
+// per-message timer allocation or an all-client scan on each poll.
+priv fn maintenance(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if s.now < s.next_sweep { return }
+    // Complete a pass within short configured deadlines as well.
+    let shortest = std.num.min(s.config.heartbeat_ms, s.config.handshake_ms)
+    s.next_sweep = s.now + std.num.clamp(shortest / 16, 1, 50)
+    for k in 0..s.feeds.len() {
+        if !s.feeds[k].connected && s.now >= s.feeds[k].retry_at && !begin_feed(mut s, k) {
+            retry(mut s.feeds[k], s.now)
+        }
+    }
+    let n = s.peers.len()
+    for _ in 0..((n + 15) / 16) {
+        if s.cursor >= n { s.cursor = 0 }
+        let i = s.cursor
+        s.cursor += 1
+        expire(mut s, i)
+    }
+}
+
+/// Drive one readiness batch, waiting at most wait_ms for the first event.
+/// Pass zero to integrate with a caller-owned loop.
+pub fn Server.tick(mut s: Server, wait_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    tick_with(mut s, wait_ms, drain)?
+}
+
+/// Like tick, with up to config.writers sending a large broadcast in parallel.
+/// The owner still handles all reads, queue accounting and poll changes.
+pub fn Server.tick_parallel(mut s: Server, wait_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    tick_with(mut s, wait_ms, drain_parallel)?
+}
+
+priv fn tick_with(mut s: Server, wait_ms: u64, dispatch: |mut Server| -> ()) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    s.now = std.sys.Clock.now() / 1_000_000
+    if s.resume_accept != 0 && s.now >= s.resume_accept {
+        for k in 0..s.listeners.len() {
+            std.sys.Poll.register_fd(mut s.net.poll, s.listeners[k].borrow(), std.sys.Token { raw: k }, readable())?
+        }
+        s.resume_accept = 0
+    }
+    maintenance(mut s)
+    dispatch(mut s)
+    let wait_ns = work_wait(s.work, std.num.min(wait_ms, s.next_sweep - s.now) * 1_000_000)
+    let n = std.sys.Poll.wait(mut s.net.poll, mut s.events, .Some(wait_ns))?
+    s.now = std.sys.Clock.now() / 1_000_000
+    for j in 0..n {
+        let ev: std.sys.PollEvent = s.events[j]
+        ready_event(mut s, ev)?
+    }
+    n
+}

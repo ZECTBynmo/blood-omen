@@ -1,0 +1,149 @@
+namespace omen
+
+priv fn reject(mut s: Server, i: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+    s.net.stats.rejected += 1
+    finish(mut s, i, response(status, ""))
+}
+
+priv fn subscription_status(s: Server, topic: str) -> u16 {
+    if s.feeds.is_empty() { return 101 }
+    let k = s.feed_by_topic.get_cloned_str(topic) ?? return 404
+    if s.feeds[k].ready { 101 } else { 503 }
+}
+
+priv fn start_heartbeat(mut s: Server, i: u64) {
+    // Spread a burst of new connections across the first heartbeat interval.
+    let interval = s.config.heartbeat_ms
+    let offset = interval / 2 + (i * 7919) % (interval / 2 + 1)
+    s.peers[i].deadline = s.now.saturating_add(offset)
+}
+
+priv fn upgrade(mut s: Server, i: u64, role: Role, topic: str, key: str)
+    needs { std.sys.Net, std.sys.Poll } {
+    if role == .Publisher && s.net.stats.publishers >= s.config.max_publishers {
+        reject(mut s, i, 503)
+        return
+    }
+    if role == .Subscriber {
+        let status = subscription_status(s, topic)
+        if status != 101 { reject(mut s, i, status); return }
+    }
+    let tx = std.bytes.Bytes.with_capacity(160)
+    if !http.write_websocket_upgrade(mut tx, key, "", b"") {
+        reject(mut s, i, 400)
+        return
+    }
+    if !send_to(mut s, i, tx) { return }
+    s.net.stats.handshakes -= 1
+    s.peers[i].role = role
+    start_heartbeat(mut s, i)
+    if role == .Publisher {
+        s.publishers.insert(i, Publisher { topic: topic.clone() })
+        s.net.stats.publishers += 1
+    } else {
+        s.peers[i].seat = join_room(mut s.hub, topic, i)
+        s.net.stats.subscribers += 1
+    }
+}
+
+priv fn handshake(mut s: Server, i: u64, rx: [u8], mut scan: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    match http.next_head(rx, mut scan) {
+        .More => 0,
+        .Refused { status, .. } => { reject(mut s, i, status); rx.len() },
+        .Whole { head, end } => {
+            match route(s.config, rx, head) {
+                .Health => {
+                    let ok = s.ready()
+                    let reply = if ok { response(200, "true") } else { response(503, "false") }
+                    finish(mut s, i, reply)
+                },
+                .Metrics => {
+                    let snapshot = s.stats()
+                    snapshot.connections -= 1
+                    snapshot.handshakes -= 1
+                    let reply = response(200, std.json.encode(snapshot))
+                    finish(mut s, i, reply)
+                },
+                .Reject(code) => reject(mut s, i, code),
+                .Subscribe { topic, key } => upgrade(mut s, i, .Subscriber, topic, key),
+                .Publish { topic, key } => upgrade(mut s, i, .Publisher, topic, key),
+            }
+            end
+        },
+    }
+}
+
+priv fn protocol_error(mut s: Server, i: u64, code: u16) needs { std.sys.Net, std.sys.Poll } {
+    s.net.stats.protocol_errors += 1
+    let close = http.ws_encode_frame(true, 8, [(code >> 8).to_u8(), code.to_u8()], .None)
+    finish(mut s, i, close)
+}
+
+priv fn input_overload(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.net.stats.input_overloads += 1
+    if s.peers[i].role == .Handshake { reject(mut s, i, 503); return }
+    finish(mut s, i, http.ws_encode_frame(true, 8, [3u8, 245u8], .None)) // 1013, try again later
+}
+
+// Coalesce data frames from one read into one write per recipient. Keep their
+// WebSocket boundaries and flush valid messages even if the next frame fails.
+priv fn client_input(mut s: Server, i: u64, rx: [u8], mut scan: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let at = 0u64
+    if s.peers[i].role == .Handshake {
+        at = handshake(mut s, i, rx, mut scan)
+        if at == 0 || at == rx.len() || !(s.peers[i].role is .Publisher | .Subscriber) { return at }
+    }
+    let limit = s.config.max_message_bytes
+    let count = 0u64
+    let error = 0u16
+    s.batch.clear()
+    while rx.len() - at >= 2 {
+        if (rx[at + 1] & 128) == 0 { error = 1002; break }
+        let opcode = rx[at] & 15
+        let frame_limit = 125u64
+        let publisher = 0u64
+        if opcode <= 2 {
+            let .Some(k) = s.publishers.index_of_opt(i) else { error = 1008; break }
+            publisher = k
+            let f = s.publishers.values_view()[k].fragments
+            if (opcode == 0) != (f.opcode != 0) { error = 1002; break }
+            // Reject the declared length before buffering a body. Control
+            // frames have their own limit even when messages are tiny.
+            frame_limit = limit - f.data.len()
+        }
+        match http.ws_decode_frame(rx[at..rx.len()], frame_limit) {
+            .Incomplete => break,
+            .Malformed => { error = malformed_code(rx[at..rx.len()]); break },
+            .TooLarge { .. } => { error = 1009; break },
+            .Frame { frame, consumed } => {
+                at += consumed
+                match frame.opcode {
+                    8 => {
+                        if !route_batch(mut s, i, count) { return at }
+                        finish(mut s, i, http.ws_encode_frame(true, 8, frame.payload, .None))
+                        return at
+                    },
+                    9 => {
+                        let pong = http.ws_encode_frame(true, 10, frame.payload, .None)
+                        if !send_to(mut s, i, pong) { return at }
+                    },
+                    10 => s.peers[i].pinging = false,
+                    _ => {
+                        if !frame.fin && frame.payload.len() > s.config.max_total_input_bytes - s.net.stats.input_bytes {
+                            if route_batch(mut s, i, count) { input_overload(mut s, i) }
+                            return at
+                        }
+                        let publishers = s.publishers.values_view_mut()
+                        error = append_data(mut publishers[publisher].fragments, frame, mut s.batch,
+                                            mut s.net.stats.input_bytes)
+                        if error != 0 { break }
+                        if frame.fin { count += 1 }
+                    },
+                }
+            },
+        }
+    }
+    if !route_batch(mut s, i, count) { return at }
+    if error != 0 { protocol_error(mut s, i, error) }
+    at
+}

@@ -1,0 +1,94 @@
+namespace relay
+
+priv const HELP: str = r#"omen [options]
+
+  --listen IP:PORT             Bind address, repeatable, default 127.0.0.1:9000
+  --upstream IP:PORT/TOPIC     Relay this topic from a parent, repeatable
+  --origin URL                 Allowed browser Origin
+  --max-connections N          Client limit, default 125000
+  --max-handshakes N           Concurrent HTTP handshakes, default 4096
+  --max-publishers N           Concurrent publishers, default 256
+  --max-message N              Message size in bytes, default 65536
+  --max-total-input N          Retained client input bytes, default 33554432
+  --max-pending N              Unsent bytes per socket, default 262144
+  --max-total-pending N        Unsent bytes per server, default 134217728
+  --fanout-rate N              Pace high fanout in writes/second, default 0 (unlimited)
+  --writers N                  Concurrent fanout writers, 1..32, default 2
+  --max-fanout N               Broadcast queue budget in bytes, default 33554432
+  --heartbeat-ms N             Ping interval, default 30000
+  --handshake-ms N             Upgrade deadline, default 5000
+
+Set OMEN_PUBLISH_TOKEN on a root to enable /pub/TOPIC.
+Connect readers to /sub/TOPIC. Relays are read-only.
+"#
+
+priv fn invalid(reason: str) -> omen.InvalidConfig { omen.InvalidConfig { reason: reason.clone() } }
+
+priv fn address(value: str) -> std.sys.SocketAddr fails { omen.InvalidConfig } {
+    std.sys.SocketAddr.parse(value) ?? fail invalid("expected IP:PORT, got $value")
+}
+
+priv fn options(args: Vec<str>) -> omen.Config needs { std.sys.Env } fails { omen.InvalidConfig } {
+    let c = omen.Config {}
+    let listen_set = false
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 == args.len() { fail invalid("missing value after $flag") }
+        let value = args[i + 1]
+        i += 2
+        if flag == "--listen" {
+            if listen_set { c.extra_listeners.push(address(value)?) }
+            else { c.listen = address(value)?; listen_set = true }
+        }
+        else if flag == "--origin" { c.origin = value.clone() }
+        else if flag == "--upstream" {
+            let pair = std.text.split_once(value, "/") ?? fail invalid("expected IP:PORT/TOPIC")
+            c.upstreams.push(omen.Upstream { address: address(pair.before)?, topic: pair.after.clone() })
+        } else {
+            let n = std.num.parse_u64(value) ?? fail invalid("expected a number for $flag")
+            if flag == "--max-connections" { c.max_connections = n }
+            else if flag == "--max-handshakes" { c.max_handshakes = n }
+            else if flag == "--max-publishers" { c.max_publishers = n }
+            else if flag == "--max-message" { c.max_message_bytes = n }
+            else if flag == "--max-total-input" { c.max_total_input_bytes = n }
+            else if flag == "--max-pending" { c.max_pending_bytes = n }
+            else if flag == "--max-total-pending" { c.max_total_pending_bytes = n }
+            else if flag == "--fanout-rate" { c.fanout_rate = n }
+            else if flag == "--writers" { c.writers = n }
+            else if flag == "--max-fanout" { c.max_fanout_bytes = n }
+            else if flag == "--heartbeat-ms" { c.heartbeat_ms = n }
+            else if flag == "--handshake-ms" { c.handshake_ms = n }
+            else { fail invalid("unknown option $flag") }
+        }
+    }
+    if c.upstreams.is_empty() { c.publish_token = std.sys.Env.var("OMEN_PUBLISH_TOKEN") ?? "" }
+    c
+}
+
+priv fn run(move c: omen.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { omen.InvalidConfig, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let server = omen.Server.bind(move c)?
+    defer omen.Server.close(move server)?
+    for addr in server.addresses() { std.sys.Stdio.eprintln("omen listening on ${addr.text()}") }
+    while std.sys.Signals.try_recv(signals)?.is_none() {
+        let _ = server.tick_parallel(50)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(HELP); return 0 }
+        try {
+            run(options(args)?)?
+            0
+        } catch {
+            omen.InvalidConfig { reason } => { std.sys.Stdio.eprintln("omen: $reason"); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("omen: $path ${kind.message()}"); 1 },
+        }
+    }
+}

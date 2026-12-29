@@ -1,0 +1,123 @@
+namespace omen
+
+/// One persistent, read-only subscription to a parent relay.
+pub struct Upstream {
+    pub address: std.sys.SocketAddr,
+    pub topic: str,
+}
+
+pub struct Config {
+    pub listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9000),
+    /// Bind additional addresses to the same hub and connection budget.
+    pub extra_listeners: Vec<std.sys.SocketAddr> = [],
+    /// Empty disables network publishing. Subscribers never need this secret.
+    pub publish_token: str = "",
+    /// If set, a browser Origin must match this value. Native clients may omit Origin.
+    pub origin: str = "",
+    /// With parents configured, serve only these topics and reject /pub.
+    pub upstreams: Vec<Upstream> = [],
+    pub max_connections: u64 = 125_000,
+    pub max_handshakes: u64 = 4096,
+    pub max_publishers: u64 = 256,
+    pub max_message_bytes: u64 = 65_536,
+    /// Retained downstream handshake, partial frame and message fragment bytes.
+    pub max_total_input_bytes: u64 = 33_554_432,
+    /// Bytes of recipient tokens plus encoded data in the shared broadcast queue.
+    pub max_fanout_bytes: u64 = 33_554_432,
+    /// Socket writes per second. Zero lets each chunk run as soon as possible.
+    pub fanout_rate: u64 = 0,
+    /// Maximum writers for tick_parallel, including the event loop. tick is always serial.
+    pub writers: u64 = 2,
+    pub max_pending_bytes: u64 = 262_144,
+    pub max_total_pending_bytes: u64 = 134_217_728,
+    pub handshake_ms: u64 = 5000,
+    pub heartbeat_ms: u64 = 30_000,
+}
+
+pub fn valid_topic(topic: str) -> bool {
+    if topic.is_empty() || topic.len() > 128 { return false }
+    let bytes: [u8] = topic
+    for c in bytes {
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 ||
+            c == 45 || c == 46 || c == 95) { return false }
+    }
+    topic != "." && topic != ".."
+}
+
+@derive(Show)
+pub struct InvalidConfig { pub reason: str }
+
+// A wildcard listener also receives connections to the loopback address.
+priv fn self_relay(listen: std.sys.SocketAddr, upstream: std.sys.SocketAddr) -> bool {
+    if listen == upstream { return true }
+    let port = upstream.port()
+    if listen == std.sys.SocketAddr.unspecified(port) {
+        if upstream.ip() is .V4(ip) { return ip.octets()[0] == 127 }
+    }
+    listen == std.sys.SocketAddr.unspecified_v6(port) && upstream == std.sys.SocketAddr.localhost_v6(port)
+}
+
+pub fn Config.validate(c: Config) fails { InvalidConfig } {
+    if c.max_connections == 0 || c.max_connections > 0xffff_ffff - c.upstreams.len() ||
+        c.max_handshakes == 0 || c.handshake_ms == 0 || c.heartbeat_ms == 0 {
+        fail InvalidConfig { reason: "invalid connection limits or timeouts" }
+    }
+    if c.writers == 0 || c.writers > 32 {
+        fail InvalidConfig { reason: "writers must be in 1..32" }
+    }
+    if c.max_message_bytes == 0 || c.max_message_bytes > 16_777_216 ||
+        c.max_fanout_bytes == 0 || c.max_pending_bytes == 0 || c.max_total_pending_bytes == 0 ||
+        c.max_total_input_bytes == 0 {
+        fail InvalidConfig { reason: "message limit must be 1..16777216 and queue budgets must be positive" }
+    }
+    if !c.upstreams.is_empty() && !c.publish_token.is_empty() {
+        fail InvalidConfig { reason: "a relay with upstreams is read-only" }
+    }
+    let topics = Set.new<str>()
+    for parent in c.upstreams {
+        if !valid_topic(parent.topic) || !topics.insert(parent.topic.clone()) {
+            fail InvalidConfig { reason: "invalid or duplicate upstream topic" }
+        }
+        let port = parent.address.port()
+        if port == 0 || parent.address == std.sys.SocketAddr.unspecified(port) ||
+            parent.address == std.sys.SocketAddr.unspecified_v6(port) || self_relay(c.listen, parent.address) {
+            fail InvalidConfig { reason: "invalid upstream address" }
+        }
+        for listen in c.extra_listeners {
+            if self_relay(listen, parent.address) { fail InvalidConfig { reason: "invalid upstream address" } }
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub connections: u64 = 0,
+    pub handshakes: u64 = 0,
+    pub publishers: u64 = 0,
+    pub subscribers: u64 = 0,
+    pub topics: u64 = 0,
+    pub upstreams: u64 = 0,
+    pub ready_upstreams: u64 = 0,
+    pub upstream_disconnects: u64 = 0,
+    pub messages: u64 = 0,
+    pub deliveries: u64 = 0,
+    pub batches: u64 = 0,
+    pub last_fanout_ns: u64 = 0,
+    /// Most recently completed batch. The three intervals sum to last_fanout_ns.
+    pub last_prepare_ns: u64 = 0,
+    pub last_dispatch_ns: u64 = 0,
+    pub last_wait_ns: u64 = 0,
+    pub last_chunks: u64 = 0,
+    pub peak_fanout_ns: u64 = 0,
+    pub fanout_bytes: u64 = 0,
+    pub overloads: u64 = 0,
+    pub input_bytes: u64 = 0,
+    pub input_overloads: u64 = 0,
+    pub pending_bytes: u64 = 0,
+    pub slow_disconnects: u64 = 0,
+    pub timeouts: u64 = 0,
+    pub accept_backoffs: u64 = 0,
+    pub rejected: u64 = 0,
+    pub poll_errors: u64 = 0,
+    pub protocol_errors: u64 = 0,
+}

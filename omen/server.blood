@@ -1,0 +1,194 @@
+namespace omen
+
+@derive(Copy, Eq)
+priv enum Role { Empty, Handshake, Subscriber, Publisher, Dialing, Parent, Closing }
+
+@derive(Copy)
+priv struct Peer {
+    role: Role = .Empty,
+    pinging: bool = false,
+    deadline: u64 = 0,
+    feed: u64 = 0,
+    seat: Seat = Seat {},
+}
+
+priv struct Publisher {
+    topic: str,
+    fragments: Fragments = Fragments {},
+}
+
+priv struct Feed {
+    client: http.WsClient = http.WsClient.closed(),
+    connected: bool = false,
+    ready: bool = false,
+    retry_at: u64 = 0,
+    backoff: u64 = 100,
+}
+
+/// A single owner drives all sockets. Use one server per process or worker.
+/// Call tick repeatedly, publish between ticks, and close when done.
+pub struct Server {
+    priv config: Config,
+    priv listeners: Vec<std.os.Fd>,
+    priv addresses: Vec<std.sys.SocketAddr>,
+    priv resume_accept: u64 = 0,
+    priv net: Network,
+    priv hub: Rooms,
+    priv publishers: Map<u64, Publisher> = [],
+    priv inputs: Map<u64, Incomplete> = [],
+    priv peers: Vec<Peer> = [],
+    priv feeds: Vec<Feed>,
+    priv feed_by_topic: std.SecureMap<str, u64>,
+    priv events: Vec<std.sys.PollEvent> = [],
+    priv work: Fanout = Fanout {},
+    priv ping: std.bytes.Bytes,
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv batch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv now: u64 = 0,
+    priv next_sweep: u64 = 0,
+    priv cursor: u64 = 0,
+}
+
+pub fn Server.bind(move config: Config) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, InvalidConfig } {
+    config.validate()?
+    let hub = new_rooms()?
+    let feed_by_topic = std.SecureMap.new<str, u64>()?
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    let addresses = Vec.new<std.sys.SocketAddr>()
+    let listeners = Vec.new<std.os.Fd>()
+    errdefer close_listeners(move listeners)
+    for i in 0..config.extra_listeners.len() + 1 {
+        let addr = if i == 0 { config.listen } else { config.extra_listeners[i - 1] }
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4096 })?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: i }, readable())?
+        listeners.push(move fd)
+        addresses.push(addr.with_port(port))
+    }
+    let feeds = Vec.new<Feed>()
+    for parent in config.upstreams {
+        feed_by_topic.insert(parent.topic.clone(), feeds.len())
+        feeds.push(Feed {})
+    }
+    let stats = Stats { upstreams: feeds.len() }
+    let ping = http.ws_encode_frame(true, 9, b"", .None)
+    Server { config, listeners, addresses, hub, ping, feeds, feed_by_topic, net: Network { poll, stats } }
+}
+
+priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move listeners { std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn Server.addresses(s: Server) -> [std.sys.SocketAddr] from { s } { s.addresses.view_of() }
+
+pub fn Server.port(s: Server) -> u16 { s.addresses[0].port() }
+
+pub fn Server.stats(s: Server) -> Stats {
+    Stats { topics: s.hub.by_name.len(), ..s.net.stats.clone() }
+}
+
+pub fn Server.ready(s: Server) -> bool { s.net.stats.ready_upstreams == s.feeds.len() }
+
+pub fn Server.close(move s: Server) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let goodbye = http.ws_encode_frame(true, 8, [3u8, 233u8], .None)
+    for i in 0..s.peers.len() {
+        if s.peers[i].role is .Subscriber | .Publisher && !s.net.slots[i].writing {
+            if s.net.slots[i].fd is .Some(fd) { let _ = std.sys.Net.send_from(fd, goodbye, 0) ?? 0 }
+        }
+    }
+    close_listeners(move s.listeners)
+    shutdown_network(move s.net)?
+}
+
+priv fn install(mut s: Server, i: u64, role: Role, feed: u64) {
+    let peer = Peer { role, feed, deadline: s.now.saturating_add(s.config.handshake_ms) }
+    if i == s.peers.len() { s.peers.push(move peer) }
+    else { s.peers[i] = move peer }
+}
+
+priv fn untrack(mut s: Server, i: u64) {
+    if s.inputs.remove(i) is .Some(pending) {
+        s.net.stats.input_bytes -= pending.bytes.len()
+    }
+    match s.peers[i].role {
+        .Handshake => s.net.stats.handshakes -= 1,
+        .Publisher => {
+            if s.publishers.remove(i) is .Some(publisher) {
+                s.net.stats.input_bytes -= publisher.fragments.data.len()
+            }
+            s.net.stats.publishers -= 1
+        },
+        .Subscriber => {
+            let seat = s.peers[i].seat
+            if leave_room(mut s.hub, seat) is .Some(other) { s.peers[other].seat = seat }
+            s.net.stats.subscribers -= 1
+        },
+        .Parent | .Dialing => {
+            let k = s.peers[i].feed
+            if s.feeds[k].ready { s.net.stats.ready_upstreams -= 1 }
+            s.net.stats.upstream_disconnects += 1
+            retry(mut s.feeds[k], s.now)
+        },
+        _ => {},
+    }
+}
+
+priv fn disconnect(mut s: Server, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    if s.peers[i].role == .Empty { return }
+    if !(s.peers[i].role is .Parent | .Dialing) { s.net.stats.connections -= 1 }
+    untrack(mut s, i)
+    s.peers[i] = Peer {}
+    detach(mut s.net, i)
+}
+
+priv fn send_to(mut s: Server, i: u64, bytes: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    if offer(mut s.net, i, bytes, s.config) { return true }
+    disconnect(mut s, i)
+    false
+}
+
+priv fn finish(mut s: Server, i: u64, reply: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    if !send_to(mut s, i, reply) { return }
+    if !s.net.slots[i].writing { disconnect(mut s, i); return }
+    untrack(mut s, i)
+    s.peers[i] = Peer { role: .Closing, deadline: s.now + 2000 }
+    if !set_write_only(mut s.net.poll, s.net.slots[i]) { disconnect(mut s, i) }
+}
+
+priv fn set_write_only(mut poll: std.sys.Poller, slot: Slot) -> bool needs { std.sys.Poll } {
+    let .Some(fd) = slot.fd else { return false }
+    (try std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: slot.token },
+        std.sys.Interest.of(.Writable))).is_ok()
+}
+
+@derive(Copy, Show)
+pub enum PublishError { InvalidTopic, TooLarge, ReadOnly, Overloaded }
+
+priv fn publish(mut s: Server, topic: str, opcode: u8, payload: [u8]) -> u64
+    fails { PublishError } {
+    if !s.feeds.is_empty() { fail PublishError.ReadOnly }
+    if !valid_topic(topic) { fail PublishError.InvalidTopic }
+    if payload.len() > s.config.max_message_bytes { fail PublishError.TooLarge }
+    s.batch.clear()
+    http.ws_encode_frame_into(mut s.batch, true, opcode, payload, .None)
+    let target = audience(s.hub, topic)
+    if !stage(mut s.work, mut s.net, s.config, target, mut s.batch, 1) { fail PublishError.Overloaded }
+    target.ids.len()
+}
+
+/// Number of local recipients scheduled for the next ticks. A relay counts once.
+pub fn Server.publish_text(mut s: Server, topic: str, text: str) -> u64
+    fails { PublishError } {
+    publish(mut s, topic, 1, text)?
+}
+
+pub fn Server.publish_binary(mut s: Server, topic: str, bytes: [u8]) -> u64
+    fails { PublishError } {
+    publish(mut s, topic, 2, bytes)?
+}

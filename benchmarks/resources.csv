@@ -1,0 +1,5 @@
+subscribers,setup_s,setup_cpu_ms,empty_rss_mib,connected_rss_mib,final_rss_mib,mean_broadcast_cpu_ms,quiet_core_pct,heartbeat_core_pct,heartbeat_sample_s,pongs_including_warmup
+100,0.062,1.554,2.117,2.133,2.273,0.2785,0.1085,0.1181,32.01,200
+1000,0.069,11.701,2.113,2.191,2.477,1.8655,0.1215,0.2218,32.0,2000
+10000,0.145,92.789,2.102,3.695,3.984,23.5459,0.0989,0.5496,32.0,20000
+100000,0.926,859.305,2.09,15.871,16.199,277.0527,0.186,3.7031,32.01,200000

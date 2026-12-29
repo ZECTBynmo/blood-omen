@@ -1,0 +1,145 @@
+namespace omen
+
+// Only slow peers allocate an output buffer. Keep a cursor so a series of
+// short writes doesn't move the rest of the queue on every writable event.
+priv struct Outbox {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+priv fn queued(q: Outbox) -> u64 { q.bytes.len() - q.sent }
+
+priv fn enqueue(mut q: Outbox, bytes: [u8], limits: Config, mut stats: Stats) -> bool {
+    let n = bytes.len()
+    if n > limits.max_pending_bytes - queued(q) ||
+        n > limits.max_total_pending_bytes - stats.pending_bytes {
+        stats.slow_disconnects += 1
+        return false
+    }
+    if q.sent > 0 && (q.sent >= queued(q) || q.bytes.len() + n > limits.max_pending_bytes) {
+        q.bytes.consume(q.sent)
+        q.sent = 0
+    }
+    q.bytes.push_bytes(bytes)
+    stats.pending_bytes += n
+    true
+}
+
+priv fn advance(mut q: Outbox, n: u64, mut stats: Stats) {
+    stats.pending_bytes -= n
+    q.sent += n
+    if q.sent == q.bytes.len() { q = Outbox {} }
+}
+
+priv struct Slot {
+    fd: Option<std.os.Fd> = .None,
+    token: u64 = 0,
+    writing: bool = false,
+}
+
+priv struct Network {
+    poll: std.sys.Poller,
+    slots: Vec<Slot> = [],
+    free: Vec<u64> = [],
+    outboxes: Map<u64, Outbox> = [],
+    stats: Stats = Stats {},
+}
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+// Low 32 bits identify the slot, high bits its incarnation. Generation 0
+// is reserved for listeners. A returned event can outlive a deregistration.
+priv fn attach(mut net: Network, move fd: std.os.Fd, dialing: bool) -> u64
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let i = net.free.pop() ?? net.slots.len()
+    if i == net.slots.len() { net.slots.push(Slot {}) }
+    errdefer net.free.push(i)
+    let generation = (net.slots[i].token >> 32) + 1
+    let token = (if generation > 0xffff_ffff { 1u64 } else { generation }) << 32 | i
+    let interest = if dialing { std.sys.Interest.of(.Writable) } else { readable() }
+    std.sys.Poll.register_fd(mut net.poll, fd.borrow(), std.sys.Token { raw: token }, interest)?
+    let old = std.mem.replace(mut net.slots[i].fd, .Some(move fd))
+    if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
+    net.slots[i].token = token
+    i
+}
+
+priv fn detach(mut net: Network, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    let old = std.mem.replace(mut net.slots[i].fd, .None)
+    if move old is .Some(fd) {
+        if (try std.sys.Poll.deregister_fd(mut net.poll, fd.borrow())).is_err() {
+            net.stats.poll_errors += 1
+        }
+        std.sys.Net.close_quiet(move fd)
+        if net.slots[i].writing {
+            if net.outboxes.remove(i) is .Some(q) { net.stats.pending_bytes -= queued(q) }
+            net.slots[i].writing = false
+        }
+        net.free.push(i)
+    }
+}
+
+priv fn shutdown_network(move net: Network) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Poll.close(mut net.poll)?
+    for slot in move net.slots {
+        if move slot.fd is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+priv fn set_interest(mut poll: std.sys.Poller, slot: Slot, writing: bool) -> bool needs { std.sys.Poll } {
+    let .Some(fd) = slot.fd else { return false }
+    let interest = if writing { readable().with(.Writable) } else { readable() }
+    (try std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: slot.token }, interest)).is_ok()
+}
+
+priv fn temporary(e: std.sys.IoError) -> bool {
+    e.kind == .WouldBlock || e.is_interrupted()
+}
+
+priv fn write_once(fd: std.os.Fd, bytes: std.bytes.Bytes, start: u64) -> Option<u64> needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.send_from(fd, bytes, start)?
+        if n == 0 { return .None }
+        .Some(n)
+    } catch { e => if temporary(e) { .Some(0) } else { .None } }
+}
+
+// A blocked socket queues the entire next frame behind earlier tails.
+// Short writes transition to writable interest only once.
+priv fn queue_tail(mut net: Network, i: u64, wire: std.bytes.Bytes, n: u64, limits: Config) -> bool
+    needs { std.sys.Poll } {
+    let k = net.outboxes.ensure(i, Outbox {})
+    let queues = net.outboxes.values_view_mut()
+    let first = !net.slots[i].writing
+    net.slots[i].writing = true
+    if !enqueue(mut queues[k], wire.view_range(n, wire.len()), limits, mut net.stats) { return false }
+    !first || set_interest(mut net.poll, net.slots[i], true)
+}
+
+// On the usual writable path the kernel sees the shared frame directly,
+// with no per-subscriber allocation, poll modification or payload copy here.
+priv fn try_write(slot: Slot, wire: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    if slot.writing { return .Some(0) }
+    let .Some(fd) = slot.fd else { return .None }
+    write_once(fd, wire, 0)
+}
+
+priv fn offer(mut net: Network, i: u64, wire: std.bytes.Bytes, limits: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(n) = try_write(net.slots[i], wire) else { return false }
+    n == wire.len() || queue_tail(mut net, i, wire, n, limits)
+}
+
+priv fn flush(mut net: Network, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !net.slots[i].writing { return true }
+    let .Some(fd) = net.slots[i].fd else { return false }
+    let .Some(k) = net.outboxes.index_of_opt(i) else { return false }
+    let queues = net.outboxes.values_view_mut()
+    let .Some(n) = write_once(fd, queues[k].bytes, queues[k].sent) else { return false }
+    advance(mut queues[k], n, mut net.stats)
+    if queued(queues[k]) != 0 { return true }
+    let _ = net.outboxes.remove(i)
+    net.slots[i].writing = false
+    set_interest(mut net.poll, net.slots[i], false)
+}

@@ -1,0 +1,94 @@
+namespace omen
+
+priv fn retry(mut feed: Feed, now: u64) {
+    let delay = feed.backoff
+    feed = Feed { retry_at: now + delay, backoff: std.num.min(delay * 2, 10_000) }
+}
+
+// Each configured topic uses a regular subscriber connection. A parent can
+// itself be a relay. Data never flows back up and there is no per-leaf replay.
+priv fn begin_feed(mut s: Server, k: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let address = s.config.upstreams[k].address
+    let target = "/sub/${s.config.upstreams[k].topic}"
+    let nonce = [0u8; 16]
+    let bytes = std.sys.Random.bytes(16) ?? return false
+    for j in 0..16 { nonce[j] = bytes[j] }
+    let settings = http.WsClientConfig {
+        max_message_bytes: s.config.max_message_bytes,
+        max_frame_bytes: s.config.max_message_bytes,
+    }
+    let client = http.WsClient.connect(address.text(), target, nonce, [], .None, settings) ?? return false
+    let start = std.sys.Net.connect_start(address) ?? return false
+    let i = match move start {
+        .Connected { fd } => attach(mut s.net, move fd, true) ?? return false,
+        .InProgress { fd } => attach(mut s.net, move fd, true) ?? return false,
+    }
+    install(mut s, i, .Dialing, k)
+    s.feeds[k].connected = true
+    s.feeds[k].client = move client
+    true
+}
+
+priv fn fresh_mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(4) ?? return .None
+    .Some([random[0], random[1], random[2], random[3]])
+}
+
+priv fn flush_parent(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let k = s.peers[i].feed
+    while s.feeds[k].client.has_pending_reply() {
+        let .Some(mask) = fresh_mask() else { return false }
+        if !s.feeds[k].client.encode_next_reply(mask) { return false }
+    }
+    if !s.feeds[k].client.has_tx() { return true }
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(s.feeds[k].client.tx_view())
+    s.feeds[k].client.consume_tx(tx.len())
+    offer(mut s.net, i, tx, s.config)
+}
+
+priv fn connected(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(fd) = s.net.slots[i].fd else { return false }
+    if (try std.sys.Net.connect_finish(fd)).is_err() { return false }
+    if !set_interest(mut s.net.poll, s.net.slots[i], false) { return false }
+    s.peers[i].role = .Parent
+    flush_parent(mut s, i)
+}
+
+priv fn ping_parent(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(mask) = fresh_mask() else { return false }
+    let k = s.peers[i].feed
+    if (try s.feeds[k].client.send_ping(b"", mask)).is_err() { return false }
+    flush_parent(mut s, i)
+}
+
+priv fn parent_input(mut s: Server, i: u64, rx: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let k = s.peers[i].feed
+    let events = Vec.new<http.WsEvent>()
+    let ok = (try s.feeds[k].client.receive(rx, mut events)).is_ok()
+    let count = 0u64
+    s.batch.clear()
+    for event in events {
+        match event {
+            .Opened { .. } => {
+                s.net.stats.ready_upstreams += 1
+                s.feeds[k].ready = true
+                s.feeds[k].backoff = 100
+                start_heartbeat(mut s, i)
+            },
+            .Message(message) => {
+                match message {
+                    .Text(text) => http.ws_encode_frame_into(mut s.batch, true, 1, text, .None),
+                    .Binary(data) => http.ws_encode_frame_into(mut s.batch, true, 2, data, .None),
+                }
+                count += 1
+            },
+            .Pong(_) => s.peers[i].pinging = false,
+            .Ping(_) | .Closed(_) => {},
+        }
+    }
+    if !route_batch(mut s, i, count) { return }
+    if !flush_parent(mut s, i) || !ok || s.feeds[k].client.phase() == .Closed {
+        disconnect(mut s, i)
+    }
+}

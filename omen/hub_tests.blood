@@ -1,0 +1,40 @@
+namespace omen
+
+test "swap removal repairs the index and empty topics release their slot" {
+    provide { std.sys.Host } {
+        let h = Hub.new()?
+        assert h.subscribe("a", 9)
+        assert h.subscribe("b", 10)
+        assert h.subscribe("a", 11)
+        assert !h.subscribe("b", 11)
+        assert h.unsubscribe(9)
+        assert !h.unsubscribe(9)
+        assert h.members("a")[0] == 11
+        assert h.unsubscribe(11)
+        assert h.topics() == 1
+        assert h.subscribe("c", 11)
+        assert h.members("b")[0] == 10
+        assert h.members("a").len() == 0
+        assert h.members("c")[0] == 11
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sum_ids(h: Hub, topic: str) -> u64 {
+    let sum = 0u64
+    for id in h.members(topic) { sum += id }
+    sum
+}
+
+test "100k subscriptions support allocation-free traversal and churn" {
+    provide { std.sys.Host } {
+        let h = Hub.new()?
+        let n = 100_000u64
+        for i in 0..n { assert h.subscribe("hot", i) }
+        assert sum_ids(h, "hot") == 4_999_950_000u64
+        for i in 0..n / 2 { assert h.unsubscribe(2 * i) }
+        assert sum_ids(h, "hot") == 2_500_000_000u64
+        for i in 0..n / 2 { assert h.unsubscribe(2 * i + 1) }
+        assert h.len() == 0 && h.topics() == 0
+    }
+}

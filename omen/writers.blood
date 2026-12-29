@@ -1,0 +1,58 @@
+namespace omen
+
+priv const WRITE_BLOCK: u64 = 64
+
+@derive(Copy)
+priv struct ShortWrite {
+    id: u64,
+    sent: Option<u64>,
+}
+
+priv struct Progress {
+    complete: u64 = 0,
+    short: Vec<ShortWrite> = [],
+}
+
+// Each snapshot contains a socket at most once. Writers only borrow the
+// descriptor table, so the owner cannot recycle a descriptor until they join.
+priv fn write_range(slots: [Slot], peers: [Peer], tokens: [u64], wire: std.bytes.Bytes) -> Progress
+    needs { std.sys.Net } {
+    let out = Progress {}
+    for token in tokens {
+        let i = token & 0xffff_ffff
+        if slots[i].token != token || peers[i].role != .Subscriber { continue }
+        let sent = try_write(slots[i], wire)
+        if sent == .Some(wire.len()) { out.complete += 1 }
+        else { out.short.push(ShortWrite { id: i, sent }) }
+    }
+    out
+}
+
+priv fn write_ranges(slots: [Slot], peers: [Peer], tokens: [u64], wire: std.bytes.Bytes,
+                     writers: u64) -> Vec<Progress> needs { std.sys.Net, std.tasks.Tasks } {
+    // Claim small contiguous blocks so expensive writes on one worker
+    // need not stall the others. Results remain in snapshot order.
+    let size = WRITE_BLOCK
+    let blocks = (tokens.len() + size - 1) / size
+    std.tasks.for_n_bounded(blocks, writers, |block| {
+        let lo = block * size
+        let hi = std.num.min(lo + size, tokens.len())
+        write_range(slots, peers, tokens[lo..hi], wire)
+    })
+}
+
+// Apply short writes in snapshot order on the owner thread. This keeps
+// poll registration, backpressure and disconnects serialized between jobs.
+priv fn parallel_dispatch(mut s: Server, tokens: [u64], wire: std.bytes.Bytes, messages: u64, writers: u64)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let results = write_ranges(s.net.slots, s.peers, tokens, wire, writers)
+    for part in results {
+        s.net.stats.deliveries += part.complete * messages
+        for issue in part.short {
+            let i = issue.id
+            if issue.sent is .Some(n) && queue_tail(mut s.net, i, wire, n, s.config) {
+                s.net.stats.deliveries += messages
+            } else { disconnect(mut s, i) }
+        }
+    }
+}

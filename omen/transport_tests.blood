@@ -1,0 +1,187 @@
+namespace omen
+
+// TCP connect can complete before the listener presents the socket. Avoid
+// ticking the full server here because these tests deliberately hold a batch.
+priv fn accept_one(mut s: Server) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let before = s.net.stats.connections
+    for _ in 0..250 {
+        accept_ready(mut s, 0)?
+        if s.net.stats.connections > before { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "queued tails keep FIFO order across partial writes and compaction" {
+    let limits = Config { max_pending_bytes: 8, max_total_pending_bytes: 10 }
+    let q = Outbox {}
+    let stats = Stats {}
+    assert enqueue(mut q, b"abcdef", limits, mut stats)
+    advance(mut q, 3, mut stats)
+    assert enqueue(mut q, b"ghijk", limits, mut stats)
+    assert q.bytes.to_str()? == "defghijk"
+    assert stats.pending_bytes == 8
+    assert !enqueue(mut q, b"x", limits, mut stats)
+    let other = Outbox {}
+    assert !enqueue(mut other, b"xyz", limits, mut stats)
+    assert enqueue(mut other, b"xy", limits, mut stats)
+    assert stats.pending_bytes == 10 && stats.slow_disconnects == 2
+    advance(mut q, 8, mut stats)
+    assert stats.pending_bytes == 2 && q.bytes.cap() == 0
+    advance(mut other, 2, mut stats)
+    assert stats.pending_bytes == 0
+}
+
+test "embedded API checks limits before accepting work" {
+    provide { std.sys.Host } {
+        let c = Config { listen: std.sys.SocketAddr.localhost(0), max_message_bytes: 3 }
+        let s = Server.bind(move c)?
+        defer Server.close(move s)?
+        assert s.port() > 0 && s.ready()
+        assert s.publish_text("test", "xyz")? == 0
+        assert s.publish_binary("test", b"")? == 0
+        assert (try s.publish_text("test", "long")) is .Err(.TooLarge)
+        assert (try s.publish_text("a/b", "x")) is .Err(.InvalidTopic)
+        assert s.stats().messages == 2 && s.stats().deliveries == 0
+    }
+}
+
+test "a pending broadcast cannot leak through a recycled socket or a stale poll event" {
+    provide { std.sys.Host } {
+        let s = Server.bind(Config { listen: std.sys.SocketAddr.localhost(0) })?
+        defer Server.close(move s)?
+        let first = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move first)
+        assert accept_one(mut s)?
+        assert s.net.slots.len() == 1
+        upgrade(mut s, 0, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        let old = s.net.slots[0].token
+        assert s.publish_binary("t", b"old")? == 1
+        disconnect(mut s, 0)
+        let next = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move next)
+        assert accept_one(mut s)?
+        assert s.net.slots[0].token != old
+        upgrade(mut s, 0, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        drain(mut s)
+        assert s.stats().deliveries == 0 && s.stats().fanout_bytes == 0
+        ready_event(mut s, std.sys.PollEvent {
+            token: std.sys.Token { raw: old }, readable: true, writable: false, hangup: true, error: true,
+        })?
+        assert s.stats().subscribers == 1
+        assert s.publish_text("t", "new")? == 1
+        drain(mut s)
+        assert s.stats().deliveries == 1
+    }
+}
+
+test "batch merging respects subscription changes and the shared byte budget" {
+    provide { std.sys.Host } {
+        // Two one-byte messages share one 8-byte snapshot. A second
+        // subscriber forces another snapshot even before the first tick.
+        let s = Server.bind(Config { listen: std.sys.SocketAddr.localhost(0), max_fanout_bytes: 33 })?
+        defer Server.close(move s)?
+        let first = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move first)
+        assert accept_one(mut s)?
+        upgrade(mut s, 0, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        assert s.publish_text("t", "a")? == 1
+        assert s.publish_text("t", "b")? == 1
+        assert s.stats().batches == 1 && s.stats().fanout_bytes == 14
+        let second = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move second)
+        assert accept_one(mut s)?
+        upgrade(mut s, 1, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        assert s.publish_text("t", "c")? == 2
+        assert s.stats().batches == 2 && s.stats().fanout_bytes == 33
+        assert (try s.publish_text("t", "d")) is .Err(.Overloaded)
+        drain(mut s)
+        let stats = s.stats()
+        assert stats.fanout_bytes == 0 && stats.deliveries == 4
+        assert stats.messages == 3 && stats.overloads == 1
+    }
+}
+
+test "config rejects duplicate parents, self relays, and invalid limits" {
+    let local = std.sys.SocketAddr.localhost(9000)
+    let up = Upstream { address: std.sys.SocketAddr.localhost(9001), topic: "news" }
+    assert (try Config { upstreams: [up.clone(), up.clone()] }.validate()).is_err()
+    assert (try Config { listen: std.sys.SocketAddr.unspecified(9001), upstreams: [up.clone()] }.validate()).is_err()
+    assert (try Config { extra_listeners: [std.sys.SocketAddr.unspecified_v6(9001)],
+        upstreams: [Upstream { address: std.sys.SocketAddr.localhost_v6(9001), topic: "v6" }] }.validate()).is_err()
+    Config { listen: std.sys.SocketAddr.unspecified(9000), upstreams: [up.clone()] }.validate()?
+    assert (try Config { upstreams: [Upstream { address: local, topic: "t" }] }.validate()).is_err()
+    assert (try Config { upstreams: [up.clone()], publish_token: "secret" }.validate()).is_err()
+    assert (try Config { max_message_bytes: 0 }.validate()).is_err()
+    assert (try Config { max_total_input_bytes: 0 }.validate()).is_err()
+    assert (try Config { writers: 0 }.validate()).is_err()
+    assert (try Config { writers: 33 }.validate()).is_err()
+    assert !valid_topic("..") && !valid_topic("x/y") && valid_topic("price.1-2_USD")
+}
+
+test "tick drives a real HTTP upgrade and embedded publication" {
+    provide { std.sys.Host } {
+        let server = Server.bind(Config { listen: std.sys.SocketAddr.localhost(0) })?
+        defer Server.close(move server)?
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, b"GET /sub/market HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+        for _ in 0..100 {
+            let _ = server.tick(5)?
+            if server.stats().subscribers == 1 { break }
+        }
+        assert server.publish_text("market", "open")? == 1
+        let _ = server.tick(0)?
+        assert server.stats().deliveries == 1
+        let reply = std.bytes.Bytes.new()
+        for _ in 0..4 {
+            if std.sys.Net.readable(peer)? == 0 { let _ = server.tick(5)?; continue }
+            let _ = std.sys.Net.recv_upto(peer, mut reply, 512)?
+            if reply.len() >= 6 && reply.byte(reply.len() - 6) == 129 { break }
+        }
+        assert reply.len() >= 6
+        let tail = reply.len() - 6
+        assert reply.byte(tail) == 129 && reply.byte(tail + 1) == 4
+        assert reply.to_str_range(tail + 2, reply.len())? == "open"
+    }
+}
+
+test "parallel writers preserve a queued tail, skip stale tokens and clear recycled slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Server.bind(Config { listen: std.sys.SocketAddr.localhost(0), writers: 2 })?
+        defer Server.close(move s)?
+        let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move a)
+        assert accept_one(mut s)?
+        upgrade(mut s, 0, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        let b = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move b)
+        assert accept_one(mut s)?
+        upgrade(mut s, 1, .Subscriber, "t", "dGhlIHNhbXBsZSBub25jZQ==")
+        let first = http.ws_encode_frame(true, 1, b"first", .None)
+        let next = http.ws_encode_frame(true, 1, b"next", .None)
+        assert queue_tail(mut s.net, 0, first, 2, s.config)
+        let tokens = Vec.new<u64>()
+        tokens.push(s.net.slots[0].token)
+        // A whole block of invalidated recipients between the two live ones.
+        for _ in 0..64 { tokens.push(0) }
+        tokens.push(s.net.slots[1].token)
+        parallel_dispatch(mut s, tokens, next, 1, 2)
+        assert s.stats().deliveries == 2
+        assert s.net.outboxes.len() == 1 && s.stats().pending_bytes == 5 + next.len()
+        let .Some(q) = s.net.outboxes.get_view(0) else { assert false; return }
+        assert q.bytes.to_str_range(0, 5)? == "first"
+        assert q.bytes.to_str_range(7, 11)? == "next"
+        assert flush(mut s.net, 0)
+        assert !s.net.slots[0].writing && s.net.outboxes.is_empty() && s.stats().pending_bytes == 0
+        assert queue_tail(mut s.net, 0, first, 2, s.config)
+        disconnect(mut s, 0)
+        assert s.net.outboxes.is_empty() && s.stats().pending_bytes == 0
+        assert s.stats().subscribers == 1 && s.peers[1].seat.offset == 0
+        parallel_dispatch(mut s, tokens, next, 1, 2)
+        assert s.stats().deliveries == 3
+        disconnect(mut s, 1)
+        assert s.stats().subscribers == 0 && s.stats().topics == 0
+    }
+}

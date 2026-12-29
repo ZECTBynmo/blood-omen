@@ -1,0 +1,18 @@
+# Blood build output and local profiling runs
+.blood/
+/bin/
+*.dSYM/
+*.profraw
+*.profdata
+
+# Python test and benchmark tools
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

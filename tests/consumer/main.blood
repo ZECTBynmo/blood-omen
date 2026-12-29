@@ -1,0 +1,10 @@
+namespace consumer
+
+pub fn main() fails { std.sys.IoError, omen.InvalidConfig, omen.PublishError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = omen.Server.bind(omen.Config { listen: std.sys.SocketAddr.localhost(0) })?
+        defer omen.Server.close(move server)?
+        let _ = server.publish_text("ticker", "ready")?
+        let _ = server.tick_parallel(0)?
+    }
+}

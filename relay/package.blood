@@ -1,0 +1,6 @@
+Package {
+    name: "relay"
+    entry: "relay.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    deps: [Dep { name: "omen", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}
